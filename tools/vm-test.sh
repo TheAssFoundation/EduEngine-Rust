@@ -17,7 +17,6 @@ mkdir -p "$cache"
     mv "$cache/$image.part" "$cache/$image"
 }
 work=$(mktemp -d "$cache/run.XXXX"); trap 'rm -rf -- "$work"' EXIT
-qemu-img create -q -f qcow2 -b "$cache/$image" -F qcow2 "$work/disk.qcow2" 24G
 
 mkdir "$work/in"
 git -C "$repo" archive --prefix=eduengine/ HEAD | gzip > "$work/in/source.tgz"
@@ -34,9 +33,10 @@ runcmd:
 Y
 truncate -s 4M "$work/seed.img"; mkfs.vfat -n CIDATA "$work/seed.img" > /dev/null; mcopy -i "$work/seed.img" "$work/meta-data" "$work/user-data" ::
 
-nice timeout 1500 qemu-system-x86_64 -enable-kvm -cpu host -smp "${VM_CPUS:-8}" -m "${VM_MEMORY:-8G}" -display none -monitor none \
+# snapshot=on: what the machine writes goes to a temporary file, never into the image
+TMPDIR=$work nice timeout 1500 qemu-system-x86_64 -enable-kvm -cpu host -smp "${VM_CPUS:-8}" -m "${VM_MEMORY:-8G}" -display none -monitor none \
     -serial "file:$out/console.txt" -nic user,model=virtio-net-pci \
-    -drive "file=$work/disk.qcow2,if=virtio,cache=unsafe" -drive "file=$work/seed.img,if=virtio,format=raw" \
+    -drive "file=$cache/$image,if=virtio,format=qcow2,snapshot=on" -drive "file=$work/seed.img,if=virtio,format=raw" \
     -drive "file=$work/in.img,if=virtio,format=raw" -drive "file=$work/out.img,if=virtio,format=raw"
 mcopy -n -o -i "$work/out.img" '::*' "$out/"
 echo "result $(cat "$out/result.txt")"

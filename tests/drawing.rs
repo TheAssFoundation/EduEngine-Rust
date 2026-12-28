@@ -70,7 +70,7 @@ fn fsr_keeps_a_moving_picture_sharp() {
         return;
     }
     // Sideways, many pixels a picture; the 40th is compared.
-    let speed = std::env::var("SPEED").map_or(0.15, |s| s.parse().unwrap());
+    let speed = 0.15;
     let eye = |i: u32| {
         let x = (i as f32 - 39.0) * speed;
         Eye::look_at(Vec3::new(x, 4.0, -10.0), Vec3::new(x, 1.0, 0.0))

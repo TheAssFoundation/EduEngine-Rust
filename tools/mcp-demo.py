@@ -28,8 +28,9 @@ print(len(ask("tools/list")["tools"]), "tools")
 call("new_project", project="mcp-level")
 call("add_shape", shape="cube", physics="solid", position=[0, -0.5, 0], scale=[14, 1, 14], color="#5b7a8c", name="Floor")
 for i in range(9):
-    call("add_shape", shape="cube", physics="falls", position=[i * 0.9 - 4, 1, 0], scale=[0.2, 2, 1], color="#%02x40c0" % (i * 28), name=f"Domino {i}")
-call("add_shape", shape="sphere", physics="falls", position=[-4.9, 2.6, 0], scale=[0.5, 0.5, 0.5], color="#ffcc00", name="Ball")
+    call("add_shape", shape="cube", physics="falls", position=[i * 0.9 - 4, 1, 0], scale=[0.2, 2, 1], color="#%02x40c0" % (i * 28), name=f"Domino {i}",
+         rotation=[0, 0, -14 if i == 0 else 0])
+call("add_shape", shape="sphere", physics="falls", position=[-5.5, 2.6, 0], scale=[0.5, 0.5, 0.5], color="#ffcc00", name="Ball")
 played = json.loads(call("play", seconds=4)[0]["text"])
 fallen = [m["name"] for m in played["moved"] if m["name"].startswith("Domino") and m["position"][1] < 0.8]
 picture, about = call("screenshot", **{"from": [3, 5, -9], "look_at": [0, 0.5, 0]})

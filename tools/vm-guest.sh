@@ -11,7 +11,7 @@ useradd -m player; tar -C /home/player -xzf /in/source.tgz
 if [ -f /in/fsr.tgz ]; then mkdir /home/player/fsr; tar -C /home/player/fsr -xzf /in/fsr.tgz; echo "export EDU_FSR_DIR=/home/player/fsr" >> /home/player/env; fi
 echo 'export XDG_RUNTIME_DIR=/tmp/run-player; mkdir -p -m 700 $XDG_RUNTIME_DIR; cd ~/eduengine' >> /home/player/env
 chown -R player: /home/player
-as() { runuser -u player -- bash -c ". ~/env; $1"; }
+as() { runuser -u player -- env HOME=/home/player bash -c ". ~/env; $1"; }
 echo "== $(rustc --version), $(pacman -Q mesa vulkan-swrast glibc | tr '\n' ' ')"
 check "build from source" as "cargo build --release --locked 2>&1 | tail -3; exit \${PIPESTATUS[0]}"
 check "tests" as "cargo test --release --locked --workspace -- --nocapture 2>&1 | grep -E '^test |^error|panicked|NOT CHECKED|likeness'; exit \${PIPESTATUS[0]}"
@@ -32,6 +32,6 @@ sed 's/"X": -14[0-9.]*/"X": -11.0/' -i /tmp/mine/Assets/Scenes/MainScene.scene; 
 [ "$(grep -c bodies /tmp/window.txt)" -ge 2 ] || { echo "the window did not follow the file"; exit 1; }
 kill $game $sway
 W
-check "window on a Wayland desktop" runuser -u player -- bash /tmp/window.sh
+check "window on a Wayland desktop" runuser -u player -- env HOME=/home/player bash /tmp/window.sh
 cp /tmp/*.png /out/ 2>/dev/null
 exit $bad

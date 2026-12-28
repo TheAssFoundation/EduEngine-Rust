@@ -20,7 +20,7 @@ a project uses that is not supported.
 
 ## Build and run
 
-Needs Rust 1.95 or newer, a C compiler and a Vulkan driver.
+Needs Rust 1.90 or newer (tested with 1.101), a C compiler and a Vulkan driver.
 
 ```sh
 cargo build --release
