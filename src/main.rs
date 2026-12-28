@@ -6,33 +6,60 @@ use eduengine::render::{self, Eye, Fsr, Gpu, Offscreen, Scene};
 use glam::{Quat, Vec3};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-const HELP: &str = "eduengine [PROJECT...] [--fsr off|native|quality|balanced|performance]
+const HELP: &str = "eduengine [PROJECT...] [--fsr off|native|quality|balanced|performance] [--frame-gen off|fsr3|fsr4]
 Opens a project folder (one with Assets/Scenes/MainScene.scene). With several, keys 1 to 9 switch between them.
 Without one it opens demos/toybox.
 
 In the window: W A S D fly, Space and C up and down, Shift faster, hold a mouse button and move to look,
-P stops and starts the physics, R starts over, F other FSR setting, F11 full screen, Esc quits.
+P stops and starts the physics, R starts over, F other FSR setting, G other frame generation, F11 full screen, Esc quits.
 The window follows the file: change and save the level, and it shows the new one.
 
 eduengine new FOLDER            makes a project with a floor, a sun and a few shapes
 eduengine shot PROJECT FILE.png [--size 1600x900] [--after SECONDS] [--fsr SETTING] [--pictures N]
                                 draws a picture without a window and says how long one takes
+eduengine window-test [PROJECT] plays for 20 seconds in a window, switching FSR, frame generation and window size, and
+                                counts the pictures that reach the screen
 eduengine check PROJECT         reads everything a project needs and says what is missing or not supported
 eduengine meshes FILE.fbx...    prints what models hold";
 
+/// Two ways to a window: wgpu's own, or AMD's, which puts generated pictures between the drawn ones.
+enum Output {
+    Plain(wgpu::Surface<'static>, wgpu::SurfaceConfiguration),
+    Generated(Box<edu_fsr::Screen>, wgpu::Texture),
+    /// while changing from one to the other: a window takes one at a time
+    None,
+}
+
 struct View {
     window: Arc<Window>,
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    output: Output,
+    format: wgpu::TextureFormat,
+    /// why frame generation was asked for and is not running
+    problem: Option<String>,
     gpu: Gpu,
     scene: Scene,
+}
+
+/// How long a window has to keep its size before frame generation starts anew for it
+const SETTLED: Duration = Duration::from_millis(200);
+
+/// What `window-test` goes through: frame generation, FSR, window size (None: full screen)
+type Step = (Option<edu_fsr::Model>, Fsr, Option<(u32, u32)>);
+
+struct Test {
+    steps: Vec<Step>,
+    at: usize,
+    since: Instant,
+    faults: Vec<String>,
 }
 
 struct App {
@@ -49,8 +76,16 @@ struct App {
     looking: bool,
     playing: bool,
     fsr: Fsr,
+    generation: Option<edu_fsr::Model>,
+    /// the output no longer fits; since when
+    outdated: Option<Instant>,
     last: Instant,
-    counted: (Instant, u32),
+    counted: (Instant, u32, u64),
+    /// drawn and shown pictures a second, as last counted
+    rates: (f32, f32),
+    test: Option<Test>,
+    /// when the next picture may be drawn, see pace()
+    due: Instant,
     error: Option<String>,
 }
 
@@ -76,7 +111,7 @@ fn time_of(folder: &Path) -> Option<SystemTime> {
 }
 
 impl App {
-    fn new(projects: Vec<PathBuf>, fsr: Fsr) -> Result<Self> {
+    fn new(projects: Vec<PathBuf>, fsr: Fsr, generation: Option<edu_fsr::Model>) -> Result<Self> {
         let changed = time_of(&projects[0]);
         let level = open(&projects[0])?;
         let mut new = Self {
@@ -94,7 +129,12 @@ impl App {
             playing: true,
             fsr,
             last: Instant::now(),
-            counted: (Instant::now(), 0),
+            counted: (Instant::now(), 0, 0),
+            generation,
+            outdated: None,
+            rates: (0.0, 0.0),
+            test: None,
+            due: Instant::now(),
             error: None,
         };
         new.look_from(new.eye);
@@ -115,17 +155,68 @@ impl App {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(Box::new(events.owned_display_handle())));
         let surface = instance.create_surface(window.clone())?;
         let (gpu, adapter) = render::gpu(&instance, Some(&surface))?;
-        let size = window.inner_size();
-        let mut config =
-            surface.get_default_config(&adapter, size.width.max(1), size.height.max(1)).ok_or("this GPU cannot draw in the window")?;
-        // The engine applies gamma itself, so the window must not do it again.
-        config.format = config.format.remove_srgb_suffix();
-        config.present_mode = wgpu::PresentMode::AutoVsync;
-        surface.configure(&gpu.device, &config);
+        drop(surface);
         println!("GPU: {}", gpu.name);
-        let scene = Scene::new(&gpu, &self.level, config.format)?;
-        self.view = Some(View { window, surface, config, gpu, scene });
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let scene = Scene::new(&gpu, &self.level, format)?;
+        self.view = Some(View { window, instance, adapter, output: Output::None, format, problem: None, gpu, scene });
+        self.connect()?;
         self.last = Instant::now();
+        Ok(())
+    }
+
+    /// Connects the window anew: after a change of its size or of the frame generation.
+    fn connect(&mut self) -> Result<()> {
+        self.outdated = None;
+        let Some(view) = &mut self.view else { return Ok(()) };
+        let size = view.window.inner_size();
+        let size = (size.width.max(1), size.height.max(1));
+        view.problem = None;
+        if let (Output::Plain(surface, config), None) = (&mut view.output, self.generation) {
+            (config.width, config.height) = size;
+            surface.configure(&view.gpu.device, config);
+            return Ok(());
+        }
+        // The old output has to be gone before the window gets a new one.
+        view.output = Output::None;
+        let mut format = view.format;
+        if let Some(model) = self.generation {
+            let screen = match &view.gpu.fsr {
+                Ok(library) => {
+                    let surface = view.instance.create_surface(view.window.clone())?;
+                    edu_fsr::Screen::new(library.clone(), &view.gpu.device, view.gpu.spare, surface, model, size).map_err(|e| e.to_string())
+                }
+                Err(why) => Err(why.clone()),
+            };
+            match screen {
+                Ok(screen) => {
+                    format = screen.format();
+                    let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+                    let picture = render::target(&view.gpu, format, screen.size(), 1, usage);
+                    view.output = Output::Generated(Box::new(screen), picture);
+                }
+                Err(why) => {
+                    eprintln!("eduengine: no frame generation: {why}");
+                    view.problem = Some(why);
+                }
+            }
+        }
+        if let Output::None = view.output {
+            let surface = view.instance.create_surface(view.window.clone())?;
+            let mut config = surface.get_default_config(&view.adapter, size.0, size.1).ok_or("this GPU cannot draw in the window")?;
+            // The engine applies gamma itself, so the window must not do it again.
+            config.format = config.format.remove_srgb_suffix();
+            config.present_mode = wgpu::PresentMode::AutoVsync;
+            surface.configure(&view.gpu.device, &config);
+            format = config.format;
+            view.output = Output::Plain(surface, config);
+        }
+        if format != view.format {
+            view.scene = Scene::new(&view.gpu, &self.level, format)?;
+            view.format = format;
+        }
+        view.scene.forget();
+        self.counted = (Instant::now(), 0, 0);
         Ok(())
     }
 
@@ -134,7 +225,7 @@ impl App {
         self.changed = time_of(&self.projects[number]);
         let level = open(&self.projects[number])?;
         if let Some(view) = &mut self.view {
-            view.scene = Scene::new(&view.gpu, &level, view.config.format)?;
+            view.scene = Scene::new(&view.gpu, &level, view.format)?;
         }
         self.physics = Physics::new(&level);
         if move_camera {
@@ -164,6 +255,7 @@ impl App {
     }
 
     fn draw(&mut self) -> Result<()> {
+        self.pace();
         // After a pause the world goes on from where it was instead of catching up.
         let seconds = self.last.elapsed().as_secs_f32().min(0.1);
         self.last = Instant::now();
@@ -171,38 +263,91 @@ impl App {
         if self.playing {
             self.physics.advance(&mut self.level, seconds);
         }
-        let Some(view) = &mut self.view else { return Ok(()) };
-        use wgpu::CurrentSurfaceTexture as Next;
-        match view.surface.get_current_texture() {
-            Next::Success(picture) | Next::Suboptimal(picture) => {
-                let target = picture.texture.create_view(&Default::default());
-                let size = (view.config.width, view.config.height);
-                view.scene.draw(&view.gpu, &self.level, self.eye, &target, size, self.fsr, seconds * 1000.0)?;
-                view.window.pre_present_notify();
-                view.gpu.queue.present(picture);
-            }
-            Next::Timeout | Next::Occluded => {}
-            _ => view.surface.configure(&view.gpu.device, &view.config),
+        // While a window is being pulled larger, its size changes with every picture. The old output lasts until it settles.
+        if self.outdated.is_some_and(|since| since.elapsed() >= SETTLED) {
+            self.connect()?;
         }
-        self.counted.1 += 1;
-        let passed = self.counted.0.elapsed().as_secs_f32();
+        let Some(view) = &mut self.view else { return Ok(()) };
         view.window.request_redraw();
+        use wgpu::CurrentSurfaceTexture as Next;
+        match &mut view.output {
+            Output::Plain(surface, config) => match surface.get_current_texture() {
+                Next::Success(picture) | Next::Suboptimal(picture) => {
+                    let target = picture.texture.create_view(&Default::default());
+                    let size = (config.width, config.height);
+                    view.scene.draw(&view.gpu, &self.level, self.eye, &target, size, self.fsr, seconds * 1000.0)?;
+                    view.window.pre_present_notify();
+                    view.gpu.queue.present(picture);
+                    self.counted.1 += 1;
+                }
+                Next::Timeout | Next::Occluded => {}
+                _ => surface.configure(&view.gpu.device, config),
+            },
+            Output::Generated(screen, picture) => {
+                let target = picture.create_view(&Default::default());
+                view.scene.draw(&view.gpu, &self.level, self.eye, &target, screen.size(), self.fsr, seconds * 1000.0)?;
+                let drawn = view.scene.drawn().ok_or("nothing was drawn")?;
+                view.window.pre_present_notify();
+                match screen.show(&view.gpu.queue, picture, &drawn) {
+                    Ok(edu_fsr::Shown::Yes) => self.counted.1 += 1,
+                    Ok(edu_fsr::Shown::Outdated) => self.outdated = Some(Instant::now() - SETTLED),
+                    Err(why) => {
+                        // Goes on without it, and says so.
+                        eprintln!("eduengine: frame generation stopped: {why}");
+                        self.generation = None;
+                        self.connect()?;
+                        if let Some(view) = &mut self.view {
+                            view.problem = Some(why.to_string());
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            Output::None => {}
+        }
+        let passed = self.counted.0.elapsed().as_secs_f32();
         if passed >= 1.0 {
-            let rate = self.counted.1 as f32 / passed;
+            let shown = match &view.output {
+                Output::Generated(screen, _) => screen.counts().2,
+                _ => 0,
+            };
+            // The first count after a change has no earlier one to compare with.
+            let fresh = shown > 0 && self.counted.2 > 0;
+            self.rates = (self.counted.1 as f32 / passed, if fresh { (shown - self.counted.2) as f32 / passed } else { 0.0 });
             let name = self.projects[self.number].file_name().unwrap_or_default().to_string_lossy().into_owned();
             let fsr = match (view.scene.fsr(), &view.scene.fsr_problem) {
                 (Some(running), _) => format!(", {running}"),
                 (None, Some(why)) => format!(", no FSR: {why}"),
                 _ => String::new(),
             };
-            view.window.set_title(&format!("EduEngine: {name} ({rate:.0} pictures a second{fsr})"));
-            self.counted = (Instant::now(), 0);
+            let rate = match (&view.output, &view.problem) {
+                (Output::Generated(screen, _), _) => format!(
+                    "{:.0} drawn and {:.0} shown a second, {}",
+                    self.rates.0,
+                    self.rates.1,
+                    screen.model().map_or("no frame generation", edu_fsr::Model::name)
+                ),
+                (_, Some(why)) => format!("{:.0} pictures a second, no frame generation: {why}", self.rates.0),
+                _ => format!("{:.0} pictures a second", self.rates.0),
+            };
+            view.window.set_title(&format!("EduEngine: {name} ({rate}{fsr})"));
+            self.counted = (Instant::now(), 0, shown);
             if time_of(&self.projects[self.number]) != self.changed {
                 let result = self.load(self.number, false);
                 self.report(result);
             }
         }
         Ok(())
+    }
+
+    /// With frame generation, draws at half the monitor's rate. Drawing any faster, there would be more pictures than the
+    /// monitor can show, and AMD's code drops generated ones to keep up, which looks uneven.
+    fn pace(&mut self) {
+        let Some(View { output: Output::Generated(..), window, .. }) = &self.view else { return };
+        let Some(rate) = window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).filter(|r| *r > 0) else { return };
+        let now = Instant::now();
+        self.due = (self.due + Duration::from_secs_f64(2000.0 / rate as f64)).max(now);
+        std::thread::sleep(self.due - now);
     }
 
     fn fail(&mut self, events: &ActiveEventLoop, result: Result<()>) {
@@ -235,6 +380,14 @@ impl App {
                 let at = Fsr::ALL.iter().position(|f| *f == self.fsr).unwrap_or(0);
                 self.fsr = Fsr::ALL[(at + 1) % Fsr::ALL.len()];
             }
+            KeyCode::KeyG => {
+                self.generation = match self.generation {
+                    None => Some(edu_fsr::Model::Three),
+                    Some(edu_fsr::Model::Three) => Some(edu_fsr::Model::Four),
+                    Some(edu_fsr::Model::Four) => None,
+                };
+                self.outdated = Some(Instant::now() - SETTLED);
+            }
             KeyCode::F11 => {
                 if let Some(v) = &self.view {
                     let full = v.window.fullscreen().is_none().then_some(winit::window::Fullscreen::Borderless(None));
@@ -247,6 +400,76 @@ impl App {
                     self.report(result);
                 }
             }
+        }
+    }
+}
+
+/// How long each step of the test runs, and from when on its pictures are counted
+const STEP: Duration = Duration::from_millis(3300);
+
+impl App {
+    fn test_step(&mut self, events: &ActiveEventLoop) {
+        let (Some(test), Some(view)) = (&mut self.test, &self.view) else { return };
+        let started = test.at > 0;
+        if started && test.since.elapsed() < STEP {
+            return;
+        }
+        if started {
+            let (model, fsr, size) = test.steps[test.at - 1];
+            let running = match &view.output {
+                Output::Generated(screen, _) => screen.model(),
+                _ => None,
+            };
+            let (drawn, shown) = self.rates;
+            let size = size.map_or("full screen".into(), |(w, h)| format!("window {w}x{h}"));
+            let wanted = model.map_or("no frame generation", edu_fsr::Model::name);
+            let now = view.window.inner_size();
+            let line = format!("{wanted}, upscaling {}, {size} (really {}x{})", fsr.name(), now.width, now.height);
+            let fault = if let Some(why) = &view.problem {
+                Some(format!("does not run: {why}"))
+            } else if running != model {
+                Some("something else runs".into())
+            } else if let Some(why) = &view.scene.fsr_problem {
+                Some(format!("no FSR: {why}"))
+            } else if drawn < 5.0 {
+                Some(format!("only {drawn:.1} pictures a second"))
+            } else if model.is_some() && !(1.9..=2.1).contains(&(shown / drawn)) {
+                Some(format!("{drawn:.1} drawn and {shown:.1} shown a second: not twice as many"))
+            } else {
+                None
+            };
+            match fault {
+                Some(why) => {
+                    println!("FAIL {line}: {why}");
+                    test.faults.push(line);
+                }
+                None if model.is_some() => println!("PASS {line}: {drawn:.1} drawn, {shown:.1} shown a second"),
+                None => println!("PASS {line}: {drawn:.1} a second"),
+            }
+        }
+        let Some(&(model, fsr, size)) = test.steps.get(test.at) else {
+            if let Some(stats) = view.gpu.fsr.as_ref().ok().and_then(|l| l.stats()) {
+                println!("{stats:?}");
+                if stats.present_errors + stats.refusals > 0 {
+                    test.faults.push("errors counted by the loader".into());
+                }
+            }
+            if !test.faults.is_empty() {
+                self.error = Some(format!("{} of {} steps failed", test.faults.len(), test.steps.len()));
+            }
+            events.exit();
+            return;
+        };
+        test.at += 1;
+        test.since = Instant::now();
+        view.window.set_fullscreen(size.is_none().then_some(winit::window::Fullscreen::Borderless(None)));
+        if let Some((w, h)) = size {
+            let _ = view.window.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
+        }
+        self.fsr = fsr;
+        if self.generation != model {
+            self.generation = model;
+            self.outdated = Some(Instant::now() - SETTLED);
         }
     }
 }
@@ -271,14 +494,16 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => events.exit(),
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
-                if let Some(v) = &mut self.view {
-                    (v.config.width, v.config.height) = (size.width, size.height);
-                    v.surface.configure(&v.gpu.device, &v.config);
-                }
+                // wgpu's own output can follow at once.
+                let plain = self.view.as_ref().is_some_and(|v| matches!(v.output, Output::Plain(..)));
+                self.outdated = Some(if plain { Instant::now() - SETTLED } else { Instant::now() });
             }
             WindowEvent::RedrawRequested => {
                 let result = self.draw();
                 self.fail(events, result);
+                if self.test.is_some() {
+                    self.test_step(events);
+                }
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left | MouseButton::Right, .. } => {
                 self.looking = state == ElementState::Pressed
@@ -367,6 +592,7 @@ fn make(folder: &Path) -> Result<()> {
 
 fn run() -> Result<()> {
     let mut words: Vec<String> = vec![];
+    let mut generation = None;
     let (mut fsr, mut size, mut after, mut pictures) = (Fsr::Off, (1600, 900), 0.0f32, 64u32);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -377,6 +603,14 @@ fn run() -> Result<()> {
                 return Ok(());
             }
             "--fsr" => fsr = Fsr::from_name(&value()?)?,
+            "--frame-gen" => {
+                generation = match value()?.as_str() {
+                    "off" => None,
+                    "fsr3" => Some(edu_fsr::Model::Three),
+                    "fsr4" => Some(edu_fsr::Model::Four),
+                    _ => return Err("--frame-gen is off, fsr3 or fsr4".into()),
+                }
+            }
             "--after" => after = value()?.parse().ok().filter(|s| (0.0..=600.0).contains(s)).ok_or("--after takes 0 to 600 seconds")?,
             "--pictures" => pictures = value()?.parse()?,
             "--size" => {
@@ -417,12 +651,28 @@ fn run() -> Result<()> {
         ["new" | "check" | "shot", ..] => return Err(HELP.into()),
         _ => {}
     }
-    let mut projects: Vec<PathBuf> = words.iter().map(PathBuf::from).collect();
+    let test = words.first() == Some(&"window-test");
+    let mut projects: Vec<PathBuf> = words[test as usize..].iter().map(PathBuf::from).collect();
     if projects.is_empty() {
         let demo = Path::new("demos/toybox");
         projects.push(if demo.exists() { demo.into() } else { Path::new(env!("CARGO_MANIFEST_DIR")).join(demo) });
     }
-    let mut app = App::new(projects, fsr)?;
+    let mut app = App::new(projects, fsr, generation)?;
+    if test {
+        use edu_fsr::Model::{Four, Three};
+        // 3.1.6 alone where the driver cannot do 4.0.2: --frame-gen fsr3
+        let four = if generation == Some(Three) { Three } else { Four };
+        let steps = vec![
+            (None, Fsr::Off, Some((1280, 720))),
+            (Some(Three), Fsr::Off, Some((1280, 720))),
+            (Some(four), Fsr::Quality, Some((1600, 900))),
+            (None, Fsr::Performance, Some((1600, 900))),
+            (Some(Three), Fsr::Performance, None),
+            (Some(four), Fsr::Balanced, Some((1000, 700))),
+        ];
+        app.generation = None;
+        app.test = Some(Test { steps, at: 0, since: Instant::now(), faults: vec![] });
+    }
     EventLoop::new()?.run_app(&mut app)?;
     app.error.map_or(Ok(()), |e| Err(e.into()))
 }

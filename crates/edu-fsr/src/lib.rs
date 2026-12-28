@@ -1,4 +1,4 @@
-//! AMD's FSR 4.1.2 and FSR 3.1.6 for wgpu programs on Linux.
+//! AMD's FSR for wgpu programs on Linux: upscaling (4.1.2 and 3.1.6) and frame generation (4.0.2 and 3.1.6).
 //!
 //! AMD ships FSR for Vulkan as Windows libraries. [ffx-vk-linux](https://github.com/TheAssFoundation/ffx-vk-linux) loads
 //! those into a native Linux program without Wine; this crate drives it. Neither is part of this repository:
@@ -14,6 +14,8 @@ use wgpu::hal::api::Vulkan;
 
 #[doc(hidden)]
 pub mod abi;
+mod generation;
+pub use generation::{Drawn, Generator, Model, Screen, Shown};
 
 #[derive(Debug)]
 pub struct Error(String);
@@ -60,6 +62,11 @@ pub struct Library {
     destroy: abi::Destroy,
     query: abi::Query,
     run: abi::Run,
+    /// the same type as `run`; missing in loaders without frame generation
+    configure: Option<abi::Run>,
+    stats: Option<abi::GetStats>,
+    /// The file frame generation lacks, if any
+    lacks: Option<&'static str>,
     /// Never unloaded: AMD's code may have threads running in it.
     _loader: std::mem::ManuallyDrop<libloading::Library>,
 }
@@ -108,9 +115,25 @@ impl Library {
                 destroy: get(&library, "ffxDestroyContext")?,
                 query: get(&library, "ffxQuery")?,
                 run: get(&library, "ffxDispatch")?,
+                configure: get(&library, "ffxConfigure").ok(),
+                stats: get(&library, "ffxvkGetStats").ok(),
+                // The upscaler works without the second one, frame generation does not.
+                lacks: ["amd_fidelityfx_framegeneration_vk.dll", "amd_fidelityfx_loader_vk.dll"]
+                    .into_iter()
+                    .find(|f| !amd.join(f).is_file()),
                 _loader: std::mem::ManuallyDrop::new(library),
             }))
         }
+    }
+}
+
+impl Library {
+    /// What the loader counted since the program began, for finding faults: pictures shown, errors showing them, waits that
+    /// took too long, and Windows functions AMD's code asked for that the loader does not have.
+    pub fn stats(&self) -> Option<abi::Stats> {
+        let mut stats = abi::Stats::default();
+        // SAFETY: fills in the structure
+        self.stats.map(|get| unsafe { get(&mut stats) }).map(|()| stats)
     }
 }
 
@@ -122,8 +145,16 @@ struct Feature {
     flags: [vk::Bool32; 8],
 }
 
+/// A device for everything in this crate
+pub struct Opened {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    /// The queue family with three queues for [`Screen`], if there is one
+    pub spare: Option<u32>,
+}
+
 /// Opens the device with everything the driver offers switched on, as AMD's shaders need more than wgpu asks for.
-pub fn open_device(adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor) -> Result<(wgpu::Device, wgpu::Queue), Error> {
+pub fn open_device(adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor) -> Result<Opened, Error> {
     // SAFETY: handles are only used while `hal` keeps them alive. The device gets every extension wgpu needs and at least
     // the features it would switch on, because it gets all the driver has.
     unsafe {
@@ -139,6 +170,7 @@ pub fn open_device(adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor) -> Re
             (c"VK_EXT_cooperative_matrix_maintenance1", 1_000_659_000),
             (c"VK_EXT_shader_float8", 1_000_567_000),
             (c"VK_KHR_compute_shader_derivatives", 1_000_201_000),
+            (c"VK_EXT_shader_image_atomic_int64", 1_000_234_000),
             (c"VK_AMD_device_coherent_memory", 1_000_229_000),
         ];
         let mut more: Vec<Feature> = vec![];
@@ -166,15 +198,40 @@ pub fn open_device(adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor) -> Re
 
         let family = 0;
         let names: Vec<_> = extensions.iter().map(|e| e.as_ptr()).collect();
-        let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.0])];
+        let mut queues = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.0])];
+        let spare = instance.get_physical_device_queue_family_properties(physical).iter().enumerate().find_map(|(i, f)| {
+            let compute = f.queue_flags.contains(vk::QueueFlags::COMPUTE) && !f.queue_flags.contains(vk::QueueFlags::GRAPHICS);
+            (i as u32 != family && compute && f.queue_count >= 3).then_some(i as u32)
+        });
+        if let Some(spare) = spare {
+            queues.push(vk::DeviceQueueCreateInfo::default().queue_family_index(spare).queue_priorities(&[1.0; 3]));
+        }
         let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&names);
         info.p_next = (&raw const all).cast();
         let device = instance.create_device(physical, &info, None).map_err(|e| Error(format!("vkCreateDevice: {e}")))?;
+        let device = match generation::share_queues(hal.shared_instance().entry(), instance, device.handle()) {
+            Some(shared) => shared,
+            None => return error("vkQueueSubmit is missing"),
+        };
         let open = hal
             .device_from_raw(device, None, &extensions, desc.required_features, &desc.required_limits, &desc.memory_hints, family, 0)
             .map_err(|e| Error(e.to_string()))?;
-        adapter.create_device_from_hal::<Vulkan>(open, desc).map_err(|e| Error(e.to_string()))
+        let (device, queue) = adapter.create_device_from_hal::<Vulkan>(open, desc).map_err(|e| Error(e.to_string()))?;
+        Ok(Opened { device, queue, spare })
     }
+}
+
+/// To be called once for every texture AMD's code writes to (with RENDER_ATTACHMENT). wgpu does not see those writes: it
+/// takes the texture for unused and blackens it before its first use, unless something of its own was drawn into it.
+pub fn begin(device: &wgpu::Device, queue: &wgpu::Queue, output: &wgpu::Texture) {
+    let view = output.create_view(&Default::default());
+    let ops = wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store };
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, depth_slice: None, resolve_target: None, ops })],
+        ..Default::default()
+    });
+    queue.submit([encoder.finish()]);
 }
 
 /// One picture's worth of input. Depth runs from 0 (near) to 1 (far).

@@ -1,6 +1,6 @@
 #!/bin/bash
 # vm-test.sh OUTPUT_FOLDER [FSR_FOLDER] : builds and tests the committed state in a fresh Arch Linux virtual machine, with
-# a software GPU and a desktop without a screen. FSR_FOLDER holds libffx_vk_linux.so and AMD's DLL, for the FSR test.
+# a software GPU and a desktop without a screen. FSR_FOLDER holds libffx_vk_linux.so and AMD's DLLs, for the FSR tests.
 # Needs qemu, mtools, dosfstools, curl. The machine gets no port on this computer.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)

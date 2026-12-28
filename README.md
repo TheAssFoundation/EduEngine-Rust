@@ -12,7 +12,7 @@ C++, DirectX 12 and C# engine for Windows. This one opens the same project folde
 | Levels (`.scene`), materials (`.edumat`), models (`.fbx`), textures (`.dds`: DXT1, DXT5, RGBA) | read; levels also changed and saved |
 | Lighting, four shadow cascades, sky, tone mapping | the engine's formulas, in one forward pass instead of a deferred one |
 | Rigid bodies; box, sphere and capsule colliders | with [rapier](https://rapier.rs) instead of PhysX: the same rules, not the same result to the last digit |
-| AMD FSR 4.1.2 and 3.1.6 upscaling | optional, see below; the original does not have it |
+| AMD FSR 4.1.2 and 3.1.6 upscaling, FSR 4.0.2 and 3.1.6 frame generation | optional, see below; the original does not have them |
 | MCP server, so that AI models can build levels | new, see below |
 | `VariableSizeMemoryAllocator`, `RingBuffer` | ported, compared with the C++ on millions of calls (`./compare.sh`) |
 
@@ -32,7 +32,7 @@ target/release/eduengine new my-level         # a project of your own
 target/release/eduengine --help
 ```
 
-W A S D to fly, hold a mouse button to look, P stops the physics, R starts over, F changes FSR, Esc quits.
+W A S D to fly, hold a mouse button to look, P stops the physics, R starts over, F changes FSR, G changes frame generation, Esc quits.
 
 ## Let an AI build levels
 
@@ -62,11 +62,30 @@ target/release/eduengine --fsr quality
 
 The window title says which FSR runs. When it cannot run, the title says why, and the picture is drawn at full size.
 
+### Frame generation
+
+`--frame-gen fsr3` or `--frame-gen fsr4` (or G in the window) shows a generated picture between every two drawn ones: on a
+144 Hz monitor 72 are drawn and 144 shown. The title counts both. It works with and without upscaling.
+
+- It needs a GPU driver with three spare compute queues. AMD cards have them; Mesa's software Vulkan does not.
+- **fsr3** (3.1.6) runs on the normal Mesa driver.
+- **fsr4** (4.0.2, the neural network) needs a Mesa with
+  [this patch](https://github.com/TheAssFoundation/fsr4-unreal-linux/tree/main/DriverPatches/mesa-radv-r64-sampled). Without
+  it the driver would crash, so the engine checks first and refuses.
+- The engine draws at half the monitor's rate then, because AMD's code drops generated pictures when more arrive than fit.
+- As everywhere, a generated picture has to wait for the next drawn one, so controls react a little later.
+
+`eduengine window-test` tries both models, upscaling, a window and full screen for 20 seconds and counts what reaches the screen.
+
 ## Tests
 
 `cargo test --release --workspace` (draws real pictures, so it needs a Vulkan device; Mesa's software one will do).
 `tools/vm-test.sh` builds and tests everything in a fresh Arch Linux virtual machine. It passed there on
-Mesa's software Vulkan, with FSR 3.1.6. FSR 4.1.2 was tested on a Radeon RX 9070 XT. No other GPU has been tried yet.
+Mesa's software Vulkan, with FSR 3.1.6. FSR 4.1.2 and frame generation in a window were tested on a Radeon RX 9070 XT, on
+Wayland and X11. No other GPU has been tried yet.
+
+Vulkan's validation layer reports errors inside AMD's FSR shaders and libraries, the same ones as for ffx-vk-linux's own test
+programs, and none in the engine.
 
 All `unsafe` code is in `crates/edu-fsr`; the engine itself forbids it.
 

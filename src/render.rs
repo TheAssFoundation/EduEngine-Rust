@@ -65,6 +65,8 @@ pub struct Gpu {
     pub name: String,
     /// AMD's library, or why there is none
     pub fsr: std::result::Result<Arc<Library>, String>,
+    /// for frame generation, see edu_fsr::open_device
+    pub spare: Option<u32>,
 }
 
 pub fn gpu(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'static>>) -> Result<(Gpu, wgpu::Adapter)> {
@@ -86,12 +88,15 @@ pub fn gpu(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'static>>) 
         },
         Err(_) => None,
     };
-    let (device, queue) = match opened {
-        Some(opened) => opened,
-        None => pollster::block_on(adapter.request_device(&desc))?,
+    let (device, queue, spare) = match opened {
+        Some(o) => (o.device, o.queue, o.spare),
+        None => {
+            let (device, queue) = pollster::block_on(adapter.request_device(&desc))?;
+            (device, queue, None)
+        }
     };
     let info = adapter.get_info();
-    Ok((Gpu { device, queue, name: format!("{} ({})", info.name, info.driver_info), fsr }, adapter))
+    Ok((Gpu { device, queue, name: format!("{} ({})", info.name, info.driver_info), fsr, spare }, adapter))
 }
 
 struct Draw {
@@ -117,6 +122,19 @@ struct Last {
     camera: Mat4,
     world: Vec<Mat4>,
     number: u32,
+    about: About,
+}
+
+/// What frame generation wants to know about the picture
+#[derive(Clone, Copy)]
+struct About {
+    eye: Eye,
+    jitter: [f32; 2],
+    milliseconds: f32,
+    reset: bool,
+    near: f32,
+    far: f32,
+    fov: f32,
 }
 
 pub struct Scene {
@@ -194,7 +212,13 @@ fn upload(gpu: &Gpu, p: &level::Picture) -> wgpu::TextureView {
     })
 }
 
-fn target(gpu: &Gpu, format: wgpu::TextureFormat, (width, height): (u32, u32), layers: u32, more: wgpu::TextureUsages) -> wgpu::Texture {
+pub fn target(
+    gpu: &Gpu,
+    format: wgpu::TextureFormat,
+    (width, height): (u32, u32),
+    layers: u32,
+    more: wgpu::TextureUsages,
+) -> wgpu::Texture {
     gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d { width, height, depth_or_array_layers: layers },
@@ -437,7 +461,12 @@ impl Scene {
                 Err(why) => Err(why.clone()),
             };
             match made {
-                Ok(upscaler) => large = Some((upscaler, target(gpu, COLOR, size, 1, wgpu::TextureUsages::STORAGE_BINDING))),
+                Ok(upscaler) => {
+                    large = Some((
+                        upscaler,
+                        target(gpu, COLOR, size, 1, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT),
+                    ))
+                }
                 Err(why) => {
                     self.fsr_problem = Some(why);
                     render = size;
@@ -445,6 +474,9 @@ impl Scene {
             }
         }
         let own = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        if let Some((_, output)) = &large {
+            edu_fsr::begin(&gpu.device, &gpu.queue, output);
+        }
         let color = target(gpu, COLOR, render, 1, own);
         let finished = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -472,6 +504,25 @@ impl Scene {
         let t = self.targets.as_ref()?;
         let (upscaler, _) = t.large.as_ref()?;
         Some(format!("{} from {}x{}", upscaler.version().name(), t.render.0, t.render.1))
+    }
+
+    /// The last picture as frame generation needs it
+    pub fn drawn(&self) -> Option<edu_fsr::Drawn<'_>> {
+        let (t, a) = (self.targets.as_ref()?, self.last.as_ref()?.about);
+        Some(edu_fsr::Drawn {
+            depth: &t.distance,
+            motion: &t.motion,
+            jitter: a.jitter,
+            milliseconds: a.milliseconds,
+            reset: a.reset,
+            near: a.near,
+            far: a.far,
+            fov: a.fov,
+            position: a.eye.position.to_array(),
+            up: (a.eye.rotation * Vec3::Y).to_array(),
+            right: (a.eye.rotation * Vec3::X).to_array(),
+            forward: (a.eye.rotation * Vec3::Z).to_array(),
+        })
     }
 
     /// The light's view of one slice of what the camera sees (CSMRendering.cpp).
@@ -516,8 +567,13 @@ impl Scene {
         let now = projection * camera_view;
         let world = level.world();
         let reset = self.last.is_none();
-        let last =
-            self.last.take().filter(|l| l.world.len() == world.len()).unwrap_or_else(|| Last { camera: now, world: world.clone(), number });
+        let about = About { eye, jitter, milliseconds, reset, near: camera.near, far: camera.far, fov: camera.fov };
+        let last = self.last.take().filter(|l| l.world.len() == world.len()).unwrap_or_else(|| Last {
+            camera: now,
+            world: world.clone(),
+            number,
+            about,
+        });
 
         let mut data: Vec<f32> = vec![];
         for o in &level.objects {
@@ -632,7 +688,7 @@ impl Scene {
             pass.draw(0..3, 0..1);
         }
         gpu.queue.submit([encoder.finish()]);
-        self.last = Some(Last { camera: now, world, number });
+        self.last = Some(Last { camera: now, world, number, about });
         Ok(())
     }
 
@@ -687,28 +743,37 @@ impl Offscreen {
         }
         device.poll(wgpu::PollType::wait_indefinitely())?;
         let took = begun.elapsed().as_secs_f64() * 1000.0 / count.max(1) as f64;
-        let row = (width * 4).next_multiple_of(256);
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: row as u64 * height as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            target.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
-            },
-            target.size(),
-        );
-        self.gpu.queue.submit([encoder.finish()]);
-        buffer.slice(..).map_async(wgpu::MapMode::Read, |_| ());
-        device.poll(wgpu::PollType::wait_indefinitely())?;
-        let data = buffer.slice(..).get_mapped_range()?;
-        Ok((data.chunks(row as usize).flat_map(|r| &r[..width as usize * 4]).copied().collect(), took))
+        Ok((read(&self.gpu, &target)?, took))
     }
+}
+
+/// The pixels of a texture with four bytes each
+pub fn read(gpu: &Gpu, texture: &wgpu::Texture) -> Result<Vec<u8>> {
+    if texture.format().block_copy_size(None) != Some(4) {
+        return Err("only pictures with four bytes a pixel can be read".into());
+    }
+    let (device, width, height) = (&gpu.device, texture.width(), texture.height());
+    let row = (width * 4).next_multiple_of(256);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: row as u64 * height as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
+        },
+        texture.size(),
+    );
+    gpu.queue.submit([encoder.finish()]);
+    buffer.slice(..).map_async(wgpu::MapMode::Read, |_| ());
+    device.poll(wgpu::PollType::wait_indefinitely())?;
+    let data = buffer.slice(..).get_mapped_range()?;
+    Ok(data.chunks(row as usize).flat_map(|r| &r[..width as usize * 4]).copied().collect())
 }
 
 pub fn png(pixels: &[u8], (width, height): (u32, u32)) -> Result<Vec<u8>> {
