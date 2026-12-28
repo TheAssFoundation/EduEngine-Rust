@@ -70,7 +70,7 @@ The window title says which FSR runs. When it cannot run, the title says why, an
 - It needs a GPU driver with three spare compute queues. AMD cards have them; Mesa's software Vulkan does not.
 - **fsr3** (3.1.6) runs on the normal Mesa driver.
 - **fsr4** (4.0.2, the neural network) needs a Mesa with
-  [this patch](https://github.com/TheAssFoundation/fsr4-unreal-linux/tree/main/DriverPatches/mesa-radv-r64-sampled). Without
+  [this patch](https://github.com/TheAssFoundation/fsr4-unreal-linux/tree/master/DriverPatches/mesa-radv-r64-sampled). Without
   it the driver would crash, so the engine checks first and refuses.
 - The engine draws at half the monitor's rate then, because AMD's code drops generated pictures when more arrive than fit.
 - As everywhere, a generated picture has to wait for the next drawn one, so controls react a little later.
