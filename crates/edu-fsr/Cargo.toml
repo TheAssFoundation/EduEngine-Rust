@@ -1,0 +1,11 @@
+[package]
+name = "edu-fsr"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "AMD FSR 4.1.2 and FSR 3.1.6 upscaling for wgpu on Linux, through ffx-vk-linux and AMD's own Vulkan libraries"
+
+[dependencies]
+ash = "0.38"
+libloading = "0.8"
+wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "wgsl"] }

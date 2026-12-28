@@ -1,14 +1,69 @@
-# EduEngine in Rust (first steps)
+# EduEngine for Linux
 
-A port of [EduEngine](https://github.com/ArtemVetik/EduEngine) (MIT, Copyright (c) 2024 ArtemVetik), one part at a time.
+A port of [EduEngine](https://github.com/ArtemVetik/EduEngine) by ArtemVetik to Rust and native Vulkan. The original is a
+C++, DirectX 12 and C# engine for Windows. This one opens the same project folders on Linux, without Wine.
+
+## What works
 
 | Part | State |
 |---|---|
-| `VariableSizeMemoryAllocator`, `RingBuffer` | ported, no `unsafe`, same answers as the C++ on 3 million calls |
-| everything else | not started |
+| Levels (`.scene`), materials (`.edumat`), models (`.fbx`), textures (`.dds`: DXT1, DXT5, RGBA) | read; levels also changed and saved |
+| Lighting, four shadow cascades, sky, tone mapping | the engine's formulas, in one forward pass instead of a deferred one |
+| Rigid bodies; box, sphere and capsule colliders | with [rapier](https://rapier.rs) instead of PhysX: the same rules, not the same result to the last digit |
+| AMD FSR 4.1.2 and 3.1.6 upscaling | optional, see below; the original does not have it |
+| MCP server, so that AI models can build levels | new, see below |
+| `VariableSizeMemoryAllocator`, `RingBuffer` | ported, compared with the C++ on millions of calls (`./compare.sh`) |
 
-`./compare.sh` builds the original C++ (unchanged files in `tests/cpp`, with a stand-in for `pch.h`) and the port, gives both the
-same random calls and compares every answer.
+**Not there yet:** C# scripts (so the sample games open and can be looked at, but not played), particles, sound, in-game UI,
+the editor, split screen (the first camera gets the whole window), collision callbacks. `eduengine check PROJECT` lists what
+a project uses that is not supported.
 
-One difference on purpose: the C++ ring buffer grants a request so large that `m_Tail + size` overflows, and then miscounts. The port refuses it.
-Kept as in the C++: an empty ring can refuse a request that would fit, because it does not go back to the start.
+## Build and run
+
+Needs Rust 1.95 or newer, a C compiler and a Vulkan driver.
+
+```sh
+cargo build --release
+target/release/eduengine                      # the toybox demo
+target/release/eduengine path/to/project      # any EduEngine project, for example its SampleProjects
+target/release/eduengine new my-level         # a project of your own
+target/release/eduengine --help
+```
+
+W A S D to fly, hold a mouse button to look, P stops the physics, R starts over, F changes FSR, Esc quits.
+
+## Let an AI build levels
+
+`eduengine-mcp FOLDER` is an MCP server on standard input and output. It opens no network port and stays inside FOLDER.
+
+```sh
+claude mcp add eduengine -- "$PWD/target/release/eduengine-mcp" ~/my-levels
+```
+
+Its tools: `new_project`, `open_project`, `list_projects`, `get_level`, `get_object`, `add_shape`, `change_object`,
+`remove_object`, `play`, `rewind`, `screenshot`, `save`. Keep `eduengine` open on the same project and the window shows every save.
+
+## FSR
+
+AMD ships FSR for Vulkan as Windows libraries. [ffx-vk-linux](https://github.com/TheAssFoundation/ffx-vk-linux) loads them
+into native Linux programs. Neither is in this repository. To get both, run `bash Native/prepare.sh` in
+[fsr4-unreal-linux](https://github.com/TheAssFoundation/fsr4-unreal-linux), and then:
+
+```sh
+export EDU_FSR_DIR=path/to/fsr4-unreal-linux/Plugins/FSR/Binaries/ThirdParty/Linux
+target/release/eduengine --fsr quality
+```
+
+The window title says which FSR runs. When it cannot run, the title says why, and the picture is drawn at full size.
+
+## Tests
+
+`cargo test --release --workspace` (draws real pictures, so it needs a Vulkan device; Mesa's software one will do).
+`tools/vm-test.sh` builds and tests everything in a fresh Arch Linux virtual machine.
+
+All `unsafe` code is in `crates/edu-fsr`; the engine itself forbids it.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE): Copyright (c) 2024 ArtemVetik for EduEngine, which this is derived from.
+The structures in `crates/edu-fsr/src/abi.rs` follow AMD's FidelityFX SDK headers (MIT, Copyright (c) Advanced Micro Devices, Inc.).
