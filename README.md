@@ -3,6 +3,8 @@
 A port of [EduEngine](https://github.com/ArtemVetik/EduEngine) by ArtemVetik to Rust and native Vulkan. The original is a
 C++, DirectX 12 and C# engine for Windows. This one opens the same project folders on Linux, without Wine.
 
+![The toybox demo at the start and after five seconds of physics](docs/toybox.png)
+
 ## What works
 
 | Part | State |
@@ -40,6 +42,10 @@ W A S D to fly, hold a mouse button to look, P stops the physics, R starts over,
 claude mcp add eduengine -- "$PWD/target/release/eduengine-mcp" ~/my-levels
 ```
 
+![Nine dominoes that were built and knocked over through the MCP server](docs/mcp-dominoes.png)
+
+This level was made through it, by `tools/mcp-demo.py`.
+
 Its tools: `new_project`, `open_project`, `list_projects`, `get_level`, `get_object`, `add_shape`, `change_object`,
 `remove_object`, `play`, `rewind`, `screenshot`, `save`. Keep `eduengine` open on the same project and the window shows every save.
 
@@ -59,7 +65,8 @@ The window title says which FSR runs. When it cannot run, the title says why, an
 ## Tests
 
 `cargo test --release --workspace` (draws real pictures, so it needs a Vulkan device; Mesa's software one will do).
-`tools/vm-test.sh` builds and tests everything in a fresh Arch Linux virtual machine.
+`tools/vm-test.sh` builds and tests everything in a fresh Arch Linux virtual machine. It passed there on
+Mesa's software Vulkan, with FSR 3.1.6. FSR 4.1.2 was tested on a Radeon RX 9070 XT. No other GPU has been tried yet.
 
 All `unsafe` code is in `crates/edu-fsr`; the engine itself forbids it.
 
