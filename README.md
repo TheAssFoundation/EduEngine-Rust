@@ -85,7 +85,8 @@ Mesa's software Vulkan, with FSR 3.1.6. FSR 4.1.2 and frame generation in a wind
 Wayland and X11. No other GPU has been tried yet.
 
 Vulkan's validation layer reports errors inside AMD's FSR shaders and libraries, the same ones as for ffx-vk-linux's own test
-programs, and none in the engine.
+programs. Once, in one of three runs, it also reported two threads using a queue at the same time while switching frame
+generation models; the cause is not known yet.
 
 All `unsafe` code is in `crates/edu-fsr`; the engine itself forbids it.
 
