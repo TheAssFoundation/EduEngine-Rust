@@ -1,0 +1,9 @@
+[package]
+name = "edu-heaps"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Rust port of EduEngine's allocators (MIT, Copyright (c) 2024 ArtemVetik)"
+
+[lints.rust]
+unsafe_code = "forbid"
