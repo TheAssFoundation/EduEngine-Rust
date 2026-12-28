@@ -33,11 +33,13 @@ runcmd:
 Y
 truncate -s 4M "$work/seed.img"; mkfs.vfat -n CIDATA "$work/seed.img" > /dev/null; mcopy -i "$work/seed.img" "$work/meta-data" "$work/user-data" ::
 
-# snapshot=on: what the machine writes goes to a temporary file, never into the image
-TMPDIR=$work nice timeout 1500 qemu-system-x86_64 -enable-kvm -cpu host -smp "${VM_CPUS:-8}" -m "${VM_MEMORY:-8G}" -display none -monitor none \
+# snapshot=on: what the machine writes goes to a temporary file, never into the image. That file is made larger before the
+# machine starts (-S), and the machine then grows its partition by itself.
+printf 'block_resize system 24G\ncont\n' > "$work/monitor"
+TMPDIR=$work nice timeout 1500 qemu-system-x86_64 -enable-kvm -cpu host -smp "${VM_CPUS:-8}" -m "${VM_MEMORY:-8G}" -display none -monitor stdio -S \
     -serial "file:$out/console.txt" -nic user,model=virtio-net-pci \
-    -drive "file=$cache/$image,if=virtio,format=qcow2,snapshot=on" -drive "file=$work/seed.img,if=virtio,format=raw" \
-    -drive "file=$work/in.img,if=virtio,format=raw" -drive "file=$work/out.img,if=virtio,format=raw"
+    -drive "id=system,file=$cache/$image,if=virtio,format=qcow2,snapshot=on" -drive "file=$work/seed.img,if=virtio,format=raw" \
+    -drive "file=$work/in.img,if=virtio,format=raw" -drive "file=$work/out.img,if=virtio,format=raw" < "$work/monitor" > "$out/qemu.txt"
 mcopy -n -o -i "$work/out.img" '::*' "$out/"
 echo "result $(cat "$out/result.txt")"
 grep -E '^(==|PASS|FAIL)' "$out/log.txt"

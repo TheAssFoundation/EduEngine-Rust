@@ -3,7 +3,7 @@
 set -uo pipefail
 bad=0
 check() { local name=$1; shift; if "$@"; then echo "PASS $name"; else echo "FAIL $name"; bad=1; fi; }
-. /etc/os-release; echo "== $PRETTY_NAME, $(uname -r), $(nproc) processors"
+. /etc/os-release; echo "== $PRETTY_NAME, $(uname -r), $(nproc) processors, $(df -h --output=size / | tail -1 | tr -d " ") disk"
 pacman-key --init > /dev/null 2>&1; pacman-key --populate > /dev/null 2>&1
 pacman -Syu --noconfirm --needed rust gcc pkgconf vulkan-swrast vulkan-icd-loader sway grim python ttf-dejavu openssl libdrm spirv-tools > /out/pacman.txt 2>&1 \
     || { tail -5 /out/pacman.txt; echo "FAIL packages"; exit 1; }
